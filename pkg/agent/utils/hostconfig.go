@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"time"
@@ -152,6 +153,9 @@ func NewHostConfig() (*HostConfig, error) {
 	hc := &HostConfig{
 		SHostOptions: hostOpts,
 	}
+	// Normalize paths to avoid strict string-compare mismatch (e.g. trailing '/')
+	// in watchers and other path checks.
+	hc.ServersPath = filepath.Clean(hc.ServersPath)
 
 	if hc.AllowSwitchVMs && !hc.AllowRouterVMs {
 		hc.AllowRouterVMs = true
