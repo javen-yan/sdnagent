@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -134,24 +133,36 @@ func (w *watchEvent) String() string {
 }
 
 func (w *serversWatcher) scan(ctx context.Context) {
-	serversPath := w.hostConfig.ServersPath
+	serversPath := filepath.Clean(w.hostConfig.ServersPath)
 	fis, err := os.ReadDir(serversPath)
 	if err != nil {
 		log.Errorf("scan servers path %s failed: %s", serversPath, err)
 		return
 	}
 	for _, fi := range fis {
+		// NOTE: DirEntry.IsDir() doesn't follow symlink. For host side
+		// some deployments may expose guest dirs as symlinks.
 		if !fi.IsDir() {
+			if fi.Type()&os.ModeSymlink == 0 {
+				continue
+			}
+			st, err := os.Stat(filepath.Join(serversPath, fi.Name()))
+			if err != nil || !st.IsDir() {
+				continue
+			}
+			// symlink to dir, allow it
+		}
+		if !fi.IsDir() && fi.Type()&os.ModeSymlink == 0 {
 			continue
 		}
 		id := fi.Name()
 		if REGEX_UUID.MatchString(id) {
 			guestStart := time.Now()
 			log.Infof("scan guest %s", id)
-			path := path.Join(serversPath, id)
-			g, err := w.addGuestWatch(id, path)
+			guestPath := filepath.Join(serversPath, id)
+			g, err := w.addGuestWatch(id, guestPath)
 			if err != nil {
-				log.Errorf("inotify events watch guest failed during scan: %s: %s", path, err)
+				log.Errorf("inotify events watch guest failed during scan: %s: %s", guestPath, err)
 			}
 			log.Infof("end of scan guest %s addGuestWatch: %f", id, time.Since(guestStart).Seconds())
 			g.UpdateSettings(ctx, false)
@@ -162,18 +173,18 @@ func (w *serversWatcher) scan(ctx context.Context) {
 
 // addGuestWatch adds the server with <id> in <path> to watch list.  It returns
 // error when adding watch failed, but it will always return non-nil *Guest
-func (w *serversWatcher) addGuestWatch(id, path string) (*Guest, error) {
+func (w *serversWatcher) addGuestWatch(id, guestPath string) (*Guest, error) {
 	if g, ok := w.guests[id]; ok {
 		return g, nil
 	}
 	ug := &utils.Guest{
 		Id:         id,
-		Path:       path,
+		Path:       guestPath,
 		HostConfig: w.hostConfig,
 	}
 	g := NewGuest(ug, w)
 	w.guests[id] = g
-	err := w.watcher.Add(path)
+	err := w.watcher.Add(guestPath)
 	return g, err
 }
 
@@ -223,6 +234,8 @@ func (w *serversWatcher) Start(ctx context.Context, agent *AgentServer) {
 		return
 	}
 	defer w.watcher.Close()
+	// Normalize to avoid watchEvent strict compare mismatch.
+	w.hostConfig.ServersPath = filepath.Clean(w.hostConfig.ServersPath)
 	err = w.watcher.Add(w.hostConfig.ServersPath)
 	if err != nil {
 		log.Errorf("watching %s failed: %s", w.hostConfig.ServersPath, err)
@@ -427,22 +440,32 @@ func (w *serversWatcher) FindGuestDescByHostLocalIp(hostLocal *utils.HostLocal, 
 
 func (w *serversWatcher) watchEvent(ev *fsnotify.Event) (wev *watchEvent) {
 	dir, file := filepath.Split(ev.Name)
-	dir = path.Clean(dir)
-	if REGEX_UUID.MatchString(file) && dir == w.hostConfig.ServersPath {
+	dir = filepath.Clean(dir)
+	serversDir := filepath.Clean(w.hostConfig.ServersPath)
+	if REGEX_UUID.MatchString(file) && dir == serversDir {
 		wev = &watchEvent{
 			guestId:   file,
 			guestPath: ev.Name,
 		}
-		if ev.Op&fsnotify.Create != 0 {
-			wev.evType = watchEventTypeAddServerDir
-			return wev
-		} else if ev.Op&fsnotify.Remove != 0 {
+		if ev.Op&fsnotify.Remove != 0 {
 			wev.evType = watchEventTypeDelServerDir
+			return wev
+		}
+		if ev.Op&(fsnotify.Create|fsnotify.Rename) != 0 {
+			// Many writers create/move dirs atomically (rename into place).
+			// For rename events, decide add vs del by checking existence.
+			if ev.Op&fsnotify.Rename != 0 && ev.Op&fsnotify.Create == 0 {
+				if st, err := os.Stat(ev.Name); err != nil || !st.IsDir() {
+					wev.evType = watchEventTypeDelServerDir
+					return wev
+				}
+			}
+			wev.evType = watchEventTypeAddServerDir
 			return wev
 		}
 	} else if file == "desc" {
 		_, guestId := filepath.Split(dir)
-		if ev.Op&fsnotify.Write != 0 {
+		if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename|fsnotify.Remove) != 0 {
 			wev = &watchEvent{
 				evType:    watchEventTypeUpdServer,
 				guestId:   guestId,
@@ -459,8 +482,16 @@ func (w *serversWatcher) watchEvent(ev *fsnotify.Event) (wev *watchEvent) {
 		if ev.Op&fsnotify.Remove != 0 {
 			wev.evType = watchEventTypeDelServer
 			return wev
-		} else if ev.Op&fsnotify.Write != 0 {
+		} else if ev.Op&(fsnotify.Write|fsnotify.Create) != 0 {
 			wev.evType = watchEventTypeUpdServer
+			return wev
+		} else if ev.Op&fsnotify.Rename != 0 {
+			// pid may also be replaced atomically by rename.
+			if _, err := os.Stat(ev.Name); err != nil {
+				wev.evType = watchEventTypeDelServer
+			} else {
+				wev.evType = watchEventTypeUpdServer
+			}
 			return wev
 		}
 	}
